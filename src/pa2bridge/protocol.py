@@ -430,12 +430,17 @@ class HiQnetClient:
             self._require_before_deadline(deadline)
         if self._socket is None:
             raise ProtocolError("PA2 session is not connected")
+        payload = (command + "\n").encode("utf-8")
         try:
+            if deadline is not None:
+                # The previous read may have left an unrelated socket timeout.
+                # Only admission, not a send already in progress, uses the TTL.
+                self._socket.settimeout(max(0.0, deadline - time.monotonic()))
             if effective_start is not None:
                 self._require_start_before_deadline(effective_start)
             elif deadline is not None:
                 self._require_before_deadline(deadline)
-            self._socket.sendall((command + "\n").encode("utf-8"))
+            self._socket.sendall(payload)
         except OSError as error:
             self.close()
             raise ProtocolError(f"PA2 command send failed: {error}") from error

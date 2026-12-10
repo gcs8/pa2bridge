@@ -1098,6 +1098,7 @@ class MqttBridge:
         self._mqtt_connected = False
         self._mqtt_transport_connected = False
         self._mqtt_generation = 0
+        self._command_report_generation: int | None = None
         self._mqtt_ready = threading.Event()
         self._mqtt_state_changed = threading.Event()
         self._stop_event = threading.Event()
@@ -1804,16 +1805,19 @@ class MqttBridge:
             self._mqtt_transport_connected = False
             self._mqtt_generation += 1
             self._pending_subscribe_mid = None
+            # During command readback the worker holds _pa2_lock. Let it close
+            # the old PA2 connection before its next operation; Paho can now
+            # resubscribe without waiting for that read or a discovery ACK.
+            report_owns_cleanup = self._command_report_generation is not None
         if not self._stopping:
             while True:
                 try:
                     self._commands.get_nowait()
                 except Empty:
                     break
-            with self._pa2_lock:
-                self._details_valid = False
-                self._discovery_published = False
-                self.pa2_client.close()
+            if not report_owns_cleanup:
+                with self._pa2_lock:
+                    self._invalidate_pa2_session()
             self._mqtt_state_changed.set()
         else:
             self._mqtt_ready.set()
@@ -1907,150 +1911,150 @@ class MqttBridge:
             retain=True,
         )
 
+    def _invalidate_pa2_session(self) -> None:
+        # Called by the owner of _pa2_lock, never concurrently with PA2 I/O.
+        self._details_valid = False
+        self._discovery_published = False
+        self.pa2_client.close()
+
+    def _command_report_retired(self) -> bool:
+        # Protected by _mqtt_state_lock. The main worker is the only publisher.
+        return (
+            self._command_report_generation is not None
+            and self._command_report_generation != self._mqtt_generation
+        )
+
     def _execute_command(self, command: QueuedCommand) -> None:
         base = self.config.mqtt.base_topic
         device_touched = False
         with self._pa2_lock:
-            # This state lock is the command-authorization linearization boundary.
-            # A disconnect callback cannot be recorded between the final session
-            # check and the PA2 transaction; it runs before this block (rejecting
-            # the command) or after the transaction has completed.
-            with self._mqtt_state_lock:
-                stale = (
-                    self._mqtt_failure is not None
-                    or not self._mqtt_connected
-                    or command.mqtt_generation != self._mqtt_generation
-                )
-                if stale:
-                    self._details_valid = False
-                    self.pa2_client.close()
-                    return
-                if self._command_expired(command):
-                    self._publish_stale_command()
-                    return
-                try:
+            try:
+                # Keep admission and the entire actuator transaction (including
+                # rollback) on the same side of disconnect. Only its report can
+                # be abandoned; no actuator writes belong below this block.
+                with self._mqtt_state_lock:
+                    if (
+                        self._mqtt_failure is not None
+                        or not self._mqtt_connected
+                        or command.mqtt_generation != self._mqtt_generation
+                    ):
+                        self._details_valid = False
+                        self.pa2_client.close()
+                        return
+                    if self._command_expired(command):
+                        self._publish_stale_command()
+                        return
                     if self._apply_pending_sigterm():
                         return
-                    refresh_details = False
+                    self._command_report_generation = command.mqtt_generation
+                    start_deadline = self._command_deadline(command)
+                    recalled = None
                     if command.topic == f"{base}/command/preset":
                         self._details_valid = False
-                        self._publish(
-                            f"{base}/status/details", "offline", retain=True
-                        )
-                        identity = self._identity_for_connection(
-                            deadline=self._command_deadline(command)
-                        )
+                        self._publish(f"{base}/status/details", "offline", retain=True)
+                        identity = self._identity_for_connection(deadline=start_deadline)
                         if self._apply_pending_sigterm():
                             return
                         device_touched = True
-                        state = self.controller.activate_preset(
-                            command.payload,
-                            unmute_after=True,
-                            identity=identity,
-                            start_deadline=self._command_deadline(command),
+                        recalled = self.controller.activate_preset(
+                            command.payload, unmute_after=True,
+                            identity=identity, start_deadline=start_deadline,
                         )
-                        if self._apply_pending_sigterm():
-                            return
-                        post_command_deadline = (
-                            time.monotonic() + PA2_READ_CYCLE_TIMEOUT
-                        )
-                        state = self._state_with_current_identity(
-                            state,
-                            deadline=post_command_deadline,
-                        )
-                        output_result = (
-                            "outputs verified unmuted"
-                            if state.all_outputs_unmuted
-                            else "output mute state preserved"
-                        )
-                        result = f"recalled {state.current_preset.label}; {output_result}"
-                        refresh_details = True
                     elif command.topic == f"{base}/command/unmute":
                         device_touched = True
-                        self.controller.set_all_outputs_muted(
-                            False,
-                            start_deadline=self._command_deadline(command),
-                        )
-                        if self._apply_pending_sigterm():
-                            return
-                        post_command_deadline = (
-                            time.monotonic() + PA2_READ_CYCLE_TIMEOUT
-                        )
-                        state = self.controller.state(
-                            identity=self._identity_for_connection(
-                                deadline=post_command_deadline
-                            ),
-                            deadline=post_command_deadline,
-                        )
-                        result = "all outputs verified unmuted"
+                        self.controller.set_all_outputs_muted(False, start_deadline=start_deadline)
                     else:
-                        channel = command.topic.rsplit("/", 1)[-1]
                         device_touched = True
+                        channel = command.topic.rsplit("/", 1)[-1]
                         self.controller.set_output_muted(
-                            channel,
-                            command.payload == "On",
-                            start_deadline=self._command_deadline(command),
+                            channel, command.payload == "On", start_deadline=start_deadline,
                         )
-                        if self._apply_pending_sigterm():
-                            return
-                        post_command_deadline = (
-                            time.monotonic() + PA2_READ_CYCLE_TIMEOUT
-                        )
-                        state = self.controller.state(
-                            identity=self._identity_for_connection(
-                                deadline=post_command_deadline
-                            ),
-                            deadline=post_command_deadline,
-                        )
-                        result = f"{channel} mute verified {command.payload}"
-                    self.publish_state(state, deadline=post_command_deadline)
-                    if refresh_details:
-                        self._refresh_details(
-                            current_slot=state.current_preset.slot,
-                            deadline=post_command_deadline,
-                        )
-                    self._publish(
-                        f"{base}/state/last_command", result, retain=True
+                if self._apply_pending_sigterm():
+                    return
+                self._report_command(command, recalled)
+            except Exception as error:
+                with self._mqtt_state_lock:
+                    if self._command_report_retired() and self._mqtt_failure is None:
+                        return  # finally owns the disconnected PA2 session
+                if self._apply_pending_sigterm():
+                    return
+                if isinstance(error, ConnectionValidationError):
+                    LOGGER.error(
+                        "command stopped because the reconnected PA2 identity "
+                        "could not be verified; no writes were sent after reconnect"
                     )
-                except Exception as error:
-                    if self._apply_pending_sigterm():
-                        return
-                    if isinstance(error, ConnectionValidationError):
+                else:
+                    LOGGER.error("command failed (%s)", type(error).__name__)
+                if device_touched:
+                    try:
+                        self.pa2_client.close()
+                    except Exception as close_error:
                         LOGGER.error(
-                            "command stopped because the reconnected PA2 identity "
-                            "could not be verified; no writes were sent after reconnect"
-                        )
-                    else:
-                        LOGGER.error("command failed (%s)", type(error).__name__)
-                    if device_touched:
-                        try:
-                            self.pa2_client.close()
-                        except Exception as close_error:
-                            LOGGER.error(
-                                "PA2 close failed (%s)",
-                                type(close_error).__name__,
-                            )
-                        self._publish(
-                            f"{base}/status/details", "offline", retain=True
-                        )
-                        self._publish(
-                            f"{base}/status", "offline", retain=True
-                        )
-                    user_result = "ERROR: command failed"
-                    if isinstance(error, ConnectionValidationError):
-                        user_result = (
-                            "ERROR: PA2 identity could not be verified; check network "
-                            "tracking or the optional MAC setting"
+                            "PA2 close failed (%s)",
+                            type(close_error).__name__,
                         )
                     self._publish(
-                        f"{base}/state/last_command",
-                        user_result,
-                        retain=True,
+                        f"{base}/status/details", "offline", retain=True
                     )
+                    self._publish(
+                        f"{base}/status", "offline", retain=True
+                    )
+                user_result = "ERROR: command failed"
+                if isinstance(error, ConnectionValidationError):
+                    user_result = (
+                        "ERROR: PA2 identity could not be verified; check network "
+                        "tracking or the optional MAC setting"
+                    )
+                self._publish(
+                    f"{base}/state/last_command",
+                    user_result,
+                    retain=True,
+                )
+            finally:
+                with self._mqtt_state_lock:
+                    retired = self._command_report_retired()
+                    self._command_report_generation = None
+                if retired:
+                    self._invalidate_pa2_session()
+
+    def _report_command(self, command: QueuedCommand, recalled: Pa2State | None) -> None:
+        base = self.config.mqtt.base_topic
+        with self._mqtt_state_lock:
+            if self._command_report_retired():
+                return
+        deadline = time.monotonic() + PA2_READ_CYCLE_TIMEOUT
+        if recalled is not None:
+            state = self._state_with_current_identity(recalled, deadline=deadline)
+            output_result = (
+                "outputs verified unmuted"
+                if state.all_outputs_unmuted
+                else "output mute state preserved"
+            )
+            result = f"recalled {state.current_preset.label}; {output_result}"
+        else:
+            state = self.controller.state(
+                identity=self._identity_for_connection(deadline=deadline), deadline=deadline,
+            )
+            if command.topic == f"{base}/command/unmute":
+                result = "all outputs verified unmuted"
+            else:
+                channel = command.topic.rsplit("/", 1)[-1]
+                result = f"{channel} mute verified {command.payload}"
+        with self._mqtt_state_lock:
+            if self._command_report_retired():
+                return
+        self.publish_state(state, deadline=deadline)
+        if recalled is not None:
+            self._refresh_details(current_slot=state.current_preset.slot, deadline=deadline)
+        self._publish(f"{base}/state/last_command", result, retain=True)
 
     def _publish(self, topic: str, payload: str, *, retain: bool):
         with self._mqtt_state_lock:
-            if self._mqtt_failure is not None or not self._mqtt_connected:
+            if (
+                self._mqtt_failure is not None
+                or not self._mqtt_connected
+                or self._command_report_retired()
+            ):
                 return None
             try:
                 result = self._publish_checked(topic, payload, retain=retain)
@@ -2147,10 +2151,17 @@ class MqttBridge:
         failure = MqttPublishError(
             f"MQTT publication acknowledgement timed out for {topic}"
         )
-        self._mqtt_connected = False
-        self._mqtt_failure = failure
-        self._stop_event.set()
+        self._record_publication_failure(failure)
         return failure
+
+    def _record_publication_failure(self, failure: MqttPublishError) -> None:
+        with self._mqtt_state_lock:
+            # A disconnect can retire an in-flight command's discovery ACK.
+            # Abandon that report, not the reconnected worker's session.
+            if not self._command_report_retired():
+                self._mqtt_connected = False
+                self._mqtt_failure = failure
+                self._stop_event.set()
 
     def _publish_checked(self, topic: str, payload: str, *, retain: bool):
         """Publish without the command-session fence, for bounded shutdown use."""
@@ -2179,9 +2190,7 @@ class MqttBridge:
             failure = MqttPublishError(
                 f"MQTT publication acknowledgement failed for {topic}"
             )
-            self._mqtt_connected = False
-            self._mqtt_failure = failure
-            self._stop_event.set()
+            self._record_publication_failure(failure)
             raise failure from error
         if not published:
             raise self._publication_timeout(topic)

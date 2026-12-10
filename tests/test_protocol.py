@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import socket
 import socketserver
 import threading
+import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -436,6 +438,34 @@ def test_client_rejects_unsafe_timeout_values(timeout: float) -> None:
         HiQnetClient("127.0.0.1", timeout=timeout)
 
 
+def test_blocked_actuator_send_uses_operation_budget_not_previous_socket_timeout() -> None:
+    client = HiQnetClient("unused")
+    sender, peer = socket.socketpair()
+    with sender, peer:
+        client._socket = sender
+        sender.settimeout(1.0)
+        # Same command on a writable socket arrives intact.
+        path = ("Preset", "OutputGains", "SV", "HighLeftOutputMute")
+        client.set_before(path, "On", deadline=time.monotonic() + 1)
+        peer.settimeout(1.0)
+        assert peer.recv(1024) == f'set "{encode_path(path)}" "On"\n'.encode()
+
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        sender.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            for _ in range(1024):
+                sender.send(b"x" * 4096)
+        sender.settimeout(1.0)
+        start = time.monotonic()
+        with pytest.raises(ProtocolError) as failure:
+            client.set_starting_before(path, "Off", start_deadline=start + 0.05,
+                                       deadline=start + 0.1)
+        assert not isinstance(failure.value, ProtocolStartDeadlineExpired)
+        assert isinstance(failure.value.__cause__, TimeoutError)
+        assert not client.connected
+        assert time.monotonic() - start < 0.7
+
+
 def test_get_rejects_a_response_received_after_the_absolute_deadline(monkeypatch) -> None:
     clock = SimpleNamespace(now=0.0)
     sock = _LateSocket(clock, b'get "\\\\Node\\AT\\Instance_Name" "late"\r\n')
@@ -525,6 +555,9 @@ def test_set_started_before_deadline_finishes_under_operation_deadline(monkeypat
     clock = SimpleNamespace(now=0.0)
 
     class SlowSendSocket:
+        def settimeout(self, timeout: float) -> None:
+            assert timeout == 10.0  # operation deadline, not the admission TTL
+
         def __init__(self) -> None:
             self.sent: list[bytes] = []
 
