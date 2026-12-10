@@ -1204,12 +1204,13 @@ class MqttBridge:
 
             next_poll = 0.0
             reconnect_delay = 1.0
+            last_command_cleared = False
             while True:
                 self._apply_pending_sigterm()
-                if self._stop_event.is_set():
-                    break
                 if self._mqtt_failure is not None:
                     raise self._mqtt_failure
+                if self._stop_event.is_set():
+                    break
                 with self._mqtt_state_lock:
                     mqtt_connected = self._mqtt_connected
                 if not mqtt_connected:
@@ -1222,6 +1223,20 @@ class MqttBridge:
                     if not mqtt_connected:
                         self._mqtt_state_changed.wait(timeout=0.5)
                         continue
+                if not last_command_cleared:
+                    # Clear previous-session results once, after SUBACK and
+                    # before admitting current-session commands or polling.
+                    topic = f"{self.config.mqtt.base_topic}/state/last_command"
+                    with self._mqtt_state_lock:
+                        generation = self._mqtt_generation
+                        result = self._publish(topic, "", retain=True)
+                    if result is not None:
+                        last_command_cleared = self._wait_for_publication(
+                            result, topic=topic, startup_clear_generation=generation,
+                        )
+                    # Recheck stop and subscription readiness before any work,
+                    # including a retry on the new session.
+                    continue
                 if self._process_queued_diagnostic():
                     continue
                 if self._process_queued_command():
@@ -2207,15 +2222,33 @@ class MqttBridge:
         *,
         topic: str,
         timeout: float = SHUTDOWN_PUBLISH_TIMEOUT,
-    ) -> None:
+        startup_clear_generation: int | None = None,
+    ) -> bool:
+        cause = None
         try:
             result.wait_for_publish(timeout=timeout)
-            published = result.is_published()
+            if result.is_published():
+                return True
         except Exception as error:
-            failure = MqttPublishError(
-                f"MQTT publication acknowledgement failed for {topic}"
-            )
-            self._record_publication_failure(failure)
-            raise failure from error
-        if not published:
+            cause = error
+
+        with self._mqtt_state_lock:
+            if startup_clear_generation is not None:
+                if self._mqtt_failure is not None:
+                    raise self._mqtt_failure
+                # Only a disconnect retires an otherwise healthy generation.
+                # A timeout or explicit error alone is not evidence of session loss.
+                if startup_clear_generation != self._mqtt_generation and (
+                    cause is None or (
+                        isinstance(cause, RuntimeError)
+                        and result.rc in (mqtt.MQTT_ERR_CONN_LOST, mqtt.MQTT_ERR_NO_CONN)
+                    )
+                ):
+                    return False
+            if cause is not None:
+                failure = MqttPublishError(
+                    f"MQTT publication acknowledgement failed for {topic}"
+                )
+                self._record_publication_failure(failure)
+                raise failure from cause
             raise self._publication_timeout(topic)

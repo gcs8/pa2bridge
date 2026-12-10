@@ -342,6 +342,106 @@ def mock_trusted_network_mac(monkeypatch, mac_address: str | None) -> None:
     )
 
 
+@pytest.mark.parametrize("fast_suback", [False, True])
+def test_startup_clear_retries_lost_puback_only_after_fresh_suback(monkeypatch, fast_suback):
+    bridge, client, _, _ = make_bridge(monkeypatch)
+    bridge.config = AppConfig(pa2=bridge.config.pa2, mqtt=MqttConfig(
+        host="broker.invalid", base_topic="isolated/pa2",
+    ))
+    topic = "isolated/pa2/state/last_command"
+    trace = []
+    publish = client.publish
+
+    def reconnect():
+        client.on_disconnect(client, None, None, 7, None)
+        client.subscribe_mid += 1
+        client.on_connect(client, None, None, 0, None)
+
+    def fresh_suback(timeout=None):
+        trace.append("suback")
+        client.on_subscribe(client, None, client.subscribe_mid, [1], None)
+
+    def lose_ack(timeout):
+        reconnect()
+        if fast_suback:
+            fresh_suback()  # The worker may never observe connected=False.
+
+    def broker(target, payload, qos, retain):
+        result = publish(target, payload, qos, retain)
+        if target == topic and payload == "":
+            trace.append("clear")
+            if trace == ["clear"]:
+                result.wait_for_publish = lose_ack
+                result.is_published = lambda: False
+            else:
+                assert trace == ["clear", "suback", "clear"]
+                result.wait_for_publish = lambda timeout: trace.append("puback")
+        elif target == topic:
+            assert trace[-1] == "puback"
+            # An ordinary reconnect must not erase this current-session result.
+            reconnect()
+            client.on_subscribe(client, None, client.subscribe_mid, [1], None)
+        return result
+
+    bridge._diagnostics.put_nowait("ERROR: command rejected")
+    monkeypatch.setattr(client, "publish", broker)
+    monkeypatch.setattr(bridge._mqtt_state_changed, "wait", fresh_suback)
+    def poll():
+        trace.append("poll")
+        bridge._stop_event.set()
+
+    monkeypatch.setattr(bridge, "_poll_once", poll)
+    bridge.run_forever()
+
+    assert trace == ["clear", "suback", "clear", "puback", "poll"]
+    assert [p for p in client.published if not p[1] or p[0] == topic] == [
+        (topic, "", 1, True), (topic, "", 1, True), (topic, "ERROR: command rejected", 1, True),
+    ]
+    assert client.loop_started == client.loop_stopped == 1
+
+
+@pytest.mark.parametrize("outcome", ["publish_error", "connected_timeout", "ack_error", "sigterm"])
+def test_startup_clear_failure_or_stop_never_admits_work(monkeypatch, outcome):
+    bridge, client, _, _ = make_bridge(monkeypatch)
+    topic = f"{bridge.config.mqtt.base_topic}/state/last_command"
+    publish = client.publish
+
+    def broker(target, payload, qos, retain):
+        result = publish(target, payload, qos, retain)
+        if target == topic:
+            assert client.published.count((topic, "", 1, True)) == 1
+            if outcome == "publish_error":
+                result.rc = mqtt.MQTT_ERR_NO_CONN  # No disconnect callback.
+            elif outcome == "connected_timeout":
+                result.is_published = lambda: False
+            elif outcome == "ack_error":
+                def invalid_receipt(timeout):
+                    client.on_disconnect(client, None, None, 7, None)
+                    client.on_connect(client, None, None, 0, None)
+                    client.on_subscribe(client, None, client.subscribe_mid, [1], None)
+                    raise ValueError("receipt error unrelated to the disconnect")
+                result.wait_for_publish = invalid_receipt
+            else:
+                result.wait_for_publish = lambda timeout: bridge._handle_sigterm(signal.SIGTERM, None)
+        return result
+
+    monkeypatch.setattr(client, "publish", broker)
+    def forbidden_work():
+        raise AssertionError("work admitted after failed clear")
+
+    for method in ("_poll_once", "_process_queued_diagnostic", "_process_queued_command"):
+        monkeypatch.setattr(bridge, method, forbidden_work)
+    if outcome == "sigterm":
+        bridge.run_forever()
+    else:
+        expected = {"publish_error": "publish failed", "connected_timeout": "timed out",
+                    "ack_error": "acknowledgement failed"}
+        with pytest.raises(MqttPublishError, match=expected[outcome]):
+            bridge.run_forever()
+    assert bridge._stop_event.is_set()
+    assert client.published.count((topic, "", 1, True)) == 1
+
+
 def test_custom_discovery_manifests_use_distinct_identity_state_files(
     monkeypatch,
     tmp_path: Path,
@@ -3996,6 +4096,7 @@ def test_startup_transport_retry_preserves_fatal_errors_and_ready_deadline(
         bridge.run_forever()
 
     assert attempts == [1]
+    assert not any(topic.endswith("/state/last_command") for topic, *_ in client.published)
     assert client.loop_started == client.loop_stopped == (0 if failure == "configuration" else 1)
     assert pa2.connection_generation == 0 and controller.identity_calls == 0
     assert controller.activations == controller.all_mutes == controller.channel_mutes == []
@@ -4019,7 +4120,8 @@ def test_run_forever_uses_paho_background_loop_for_automatic_broker_reconnect(mo
     discovery_publishes = [
         item for item in client.published if item[0].endswith("/config")
     ]
-    assert client.wait_for_publish_calls == len(discovery_publishes) + 2
+    assert client.wait_for_publish_calls == len(discovery_publishes) + 3
+    assert client.published.count(("driverack/pa2/state/last_command", "", 1, True)) == 1
     assert pa2.closed == 1
     assert ("driverack/pa2/status", "offline", 1, True) in client.published
 
@@ -4080,6 +4182,7 @@ def test_run_forever_installs_and_restores_graceful_sigterm_handler(monkeypatch)
 
     bridge.run_forever()
 
+    assert not any(topic.endswith("/state/last_command") for topic, *_ in client.published)
     assert len(registrations) == 2
     signum, _ = registrations[0]
     assert signum == signal.SIGTERM
