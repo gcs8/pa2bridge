@@ -2848,6 +2848,50 @@ def test_preset_command_reports_verified_unmuted_state(monkeypatch) -> None:
     assert last_commands[-1] == "recalled 1: Flat; outputs verified unmuted"
 
 
+def test_disconnect_and_resubscribe_during_command_readback(monkeypatch) -> None:
+    bridge, client, pa2, controller = make_bridge(monkeypatch, expose_meters=True)
+    entered, release = threading.Event(), threading.Event()
+    original_levels = controller.output_levels
+    bridge._details_valid = bridge._discovery_published = True
+
+    def held_read(**kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return original_levels(**kwargs)
+
+    def network_loop():
+        # A valid message must not park Paho behind the read. The disconnect
+        # discards it, and only the new session's command may run afterward.
+        bridge._on_message(None, None, message("driverack/pa2/command/unmute", "PRESS"))
+        bridge._on_disconnect(client, None, None, 7, None)
+        bridge._on_connect(client, None, None, 0, None)
+        bridge._on_subscribe(client, None, client.subscribe_mid, [0], None)
+        bridge._on_message(None, None, message("driverack/pa2/command/mute/high_left", "On"))
+
+    monkeypatch.setattr(controller, "output_levels", held_read)
+    bridge._on_message(None, None, message("driverack/pa2/command/unmute", "PRESS"))
+    worker = threading.Thread(target=bridge._process_queued_command)
+    callback = threading.Thread(target=network_loop)
+    worker.start()
+    try:
+        assert entered.wait(timeout=2)
+        callback.start()
+        callback.join(timeout=1)
+        assert not callback.is_alive(), "Paho was blocked by post-command readback"
+        assert pa2.closed == 0  # read still owns the PA2 connection
+    finally:
+        release.set()
+        worker.join(timeout=2)
+        if callback.ident is not None:
+            callback.join(timeout=2)
+    assert not worker.is_alive() and not callback.is_alive()
+    assert pa2.closed == 1 and not bridge._details_valid and not bridge._discovery_published
+    assert not client.published and bridge._mqtt_failure is None
+    assert controller.all_mutes == [False] and not controller.channel_mutes
+    queued = bridge._commands.get_nowait()
+    assert queued.topic.endswith("/mute/high_left") and queued.mqtt_generation == bridge._mqtt_generation
+
+
 def test_command_queued_before_disconnect_is_discarded_and_pa2_closed(monkeypatch) -> None:
     bridge, client, pa2, controller = make_bridge(monkeypatch)
     bridge._on_message(
