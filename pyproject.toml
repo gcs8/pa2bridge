@@ -21,7 +21,7 @@ packages = ["src/pa2bridge"]
 
 [dependency-groups]
 dev = [
-  "pytest>=8.3,<9",
+  "pytest>=9.0.3,<10",
   "pytest-cov>=6,<7",
   "pip-audit==2.10.1",
   "ruff==0.12.12",
