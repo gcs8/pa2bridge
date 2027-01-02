@@ -66,6 +66,7 @@ _FREQUENCY_PATTERN = re.compile(
     r"((?:0|[1-9][0-9]*)(?:\.[0-9]+)?)(?:(k)?Hz)?", re.IGNORECASE | re.ASCII
 )
 _ASCII_UNSIGNED_INTEGER = re.compile(r"(?:0|[1-9][0-9]*)", re.ASCII)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _OUTPUT_WRITE_PACE_SECONDS = 0.2
 _FILTER_TYPES = {
     "BW 6",
@@ -1336,7 +1337,7 @@ class Pa2Controller:
         catalog: dict[int, Preset] = {}
         for slot in range(1, count + 1):
             name = entries[f"Name_{slot}"]
-            if not name or any(ord(character) < 32 or ord(character) == 127 for character in name):
+            if not name or _CONTROL_CHAR_RE.search(name) is not None:
                 raise TelemetryError(f"preset slot {slot} returned an invalid name")
             catalog[slot] = Preset(slot, name)
         self._require_unmute_before(deadline)
