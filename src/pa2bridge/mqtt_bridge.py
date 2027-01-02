@@ -802,6 +802,40 @@ class QueuedCommand:
     received_at: float
 
 
+class _WakeableStopEvent:
+    """Stop event that can also wake the idle loop when queued work arrives."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._stopped = False
+        self._work = False
+
+    def is_set(self) -> bool:
+        return self._stopped
+
+    def set(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+
+    def clear(self) -> None:
+        with self._cond:
+            self._stopped = self._work = False
+
+    def wake(self) -> None:
+        with self._cond:
+            if not self._stopped:
+                self._work = True
+                self._cond.notify_all()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        with self._cond:
+            if not self._stopped and not self._work:
+                self._cond.wait(timeout=timeout)
+            self._work = False
+            return self._stopped
+
+
 def _device_payload(device: DeviceInfo) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "identifiers": [device.identifier],
@@ -1101,7 +1135,7 @@ class MqttBridge:
         self._command_report_generation: int | None = None
         self._mqtt_ready = threading.Event()
         self._mqtt_state_changed = threading.Event()
-        self._stop_event = threading.Event()
+        self._stop_event = _WakeableStopEvent()
         self._sigterm_requested = False
         self._mqtt_failure: MqttPublishError | None = None
         self._pending_subscribe_mid: int | None = None
@@ -1111,6 +1145,7 @@ class MqttBridge:
         self._last_detail_refresh = 0.0
         self._last_detail_slot: int | None = None
         self._pa2_identity: tuple[int, DeviceIdentity] | None = None
+        self._validated_peer: tuple[int, str | None, str, str] | None = None
         self._allowed_presets: tuple[Preset, ...] = ()
         self._discovery_needs_refresh = False
         self._preset_commands: frozenset[str] = frozenset()
@@ -1269,6 +1304,7 @@ class MqttBridge:
                         )
                     else:
                         LOGGER.warning("PA2 poll failed: %s", error)
+                    next_poll = max(next_poll, time.monotonic() + reconnect_delay)
                     self._stop_event.wait(timeout=reconnect_delay)
                     reconnect_delay = min(reconnect_delay * 2, 30.0)
         except KeyboardInterrupt:
@@ -1526,6 +1562,7 @@ class MqttBridge:
             if deadline is None:
                 deadline = time.monotonic() + PA2_READ_CYCLE_TIMEOUT
             self._pa2_identity = None
+            self._validated_peer = None
             self.pa2_client.connect_before(
                 self.config.pa2.username,
                 self.config.pa2.password,
@@ -1728,6 +1765,7 @@ class MqttBridge:
         )
 
     def _validate_reconnected_peer(self, deadline: float | None) -> None:
+        self._validated_peer = None
         cached = self._pa2_identity
         identity = (
             cached[1]
@@ -1742,6 +1780,12 @@ class MqttBridge:
                 )
             if deadline is not None and time.monotonic() >= deadline:
                 raise DiscoveryStateError("PA2 peer validation deadline expired")
+            self._validated_peer = (
+                self.pa2_client.connection_generation,
+                getattr(self.pa2_client, "peer_ipv4", None),
+                device.identifier,
+                device.mac_address,
+            )
         except (DiscoveryStateError, IdentityRevalidationUnavailable) as error:
             raise ConnectionValidationError(str(error)) from error
 
@@ -1757,7 +1801,22 @@ class MqttBridge:
         if cached is None or cached[0] != generation:
             identity = self.controller.identity(deadline=deadline)
             self._pa2_identity = (generation, identity)
-            self.device = self._device_info(identity, deadline=deadline)
+            validated, self._validated_peer = self._validated_peer, None
+            if (
+                validated is not None
+                and validated[0] == generation
+                and validated[1] == getattr(self.pa2_client, "peer_ipv4", None)
+            ):
+                if time.monotonic() >= deadline:
+                    raise DiscoveryStateError("PA2 peer validation deadline expired")
+                self.device = DeviceInfo(
+                    identifier=validated[2],
+                    name=identity.instance_name,
+                    firmware=identity.firmware,
+                    mac_address=validated[3],
+                )
+            else:
+                self.device = self._device_info(identity, deadline=deadline)
             self.discovery = build_discovery_messages(
                 device=self.device,
                 presets=list(self._allowed_presets),
@@ -1898,9 +1957,11 @@ class MqttBridge:
                         received_at,
                     )
                 )
+            self._stop_event.wake()
         except (UnicodeDecodeError, ValueError, Full):
             try:
                 self._diagnostics.put_nowait("ERROR: command rejected")
+                self._stop_event.wake()
             except Full:
                 pass
 
@@ -1955,6 +2016,7 @@ class MqttBridge:
         # Called by the owner of _pa2_lock, never concurrently with PA2 I/O.
         self._details_valid = False
         self._discovery_published = False
+        self._validated_peer = None
         self.pa2_client.close()
 
     def _command_report_retired(self) -> bool:

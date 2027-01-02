@@ -15,6 +15,10 @@ from typing import Iterable
 
 _VALUE_RE = re.compile(r'^(?P<kind>get|set|setr|subr) "(?P<path>[^"]+)" "(?P<value>[^"]*)"$')
 _ERROR_RE = re.compile(r'^error "(?P<message>[^"]*)"$')
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_CHAR_NO_TAB_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_FORBIDDEN_ATOM_RE = re.compile(r'[\x00-\x1f\x7f"]')
+_FORBIDDEN_PATH_ATOM_RE = re.compile(r'[\x00-\x1f\x7f"\\]')
 _MAX_RESPONSE_LINE_BYTES = 64 * 1024
 
 
@@ -48,12 +52,8 @@ class ValueResponse:
 def _validate_atom(value: str, *, description: str, allow_backslash: bool = True) -> None:
     if not value:
         raise ValueError(f"{description} must not be empty")
-    if any(ord(character) < 32 or ord(character) == 127 for character in value):
-        raise ValueError(f"{description} contains a protocol control character")
-    forbidden = {'"', "\r", "\n"}
-    if not allow_backslash:
-        forbidden.add("\\")
-    if any(character in value for character in forbidden):
+    pattern = _FORBIDDEN_ATOM_RE if allow_backslash else _FORBIDDEN_PATH_ATOM_RE
+    if pattern.search(value) is not None:
         raise ValueError(f"{description} contains a protocol control character")
 
 
@@ -91,13 +91,13 @@ def _decode_path(path: str) -> tuple[str, ...]:
         raise ProtocolError(f"response path is empty: {path!r}")
     if any(not part for part in parts):
         raise ProtocolError(f"response path contains an empty component: {path!r}")
-    if any(any(ord(character) < 32 or ord(character) == 127 for character in part) for part in parts):
+    if _CONTROL_CHAR_RE.search(path) is not None:
         raise ProtocolError(f"response path contains a control character: {path!r}")
     return parts
 
 
 def parse_value_response(line: str) -> ValueResponse:
-    if any(ord(character) < 32 or ord(character) == 127 for character in line):
+    if _CONTROL_CHAR_RE.search(line) is not None:
         raise ProtocolError(f"value response contains a control character: {line!r}")
     match = _VALUE_RE.fullmatch(line)
     if not match:
@@ -494,11 +494,8 @@ class HiQnetClient:
         except UnicodeDecodeError as error:
             self.close()
             raise MalformedFrameError("PA2 response was not valid UTF-8") from error
-        if any(
-            (ord(character) < 32 and (character != "\t" or not allow_tab))
-            or ord(character) == 127
-            for character in line
-        ):
+        pattern = _CONTROL_CHAR_NO_TAB_RE if allow_tab else _CONTROL_CHAR_RE
+        if pattern.search(line) is not None:
             self.close()
             raise MalformedFrameError(
                 "PA2 response contained a protocol control character"
