@@ -802,6 +802,40 @@ class QueuedCommand:
     received_at: float
 
 
+class _WakeableStopEvent:
+    """Stop event that can also wake the idle loop when queued work arrives."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._stopped = False
+        self._work = False
+
+    def is_set(self) -> bool:
+        return self._stopped
+
+    def set(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+
+    def clear(self) -> None:
+        with self._cond:
+            self._stopped = self._work = False
+
+    def wake(self) -> None:
+        with self._cond:
+            if not self._stopped:
+                self._work = True
+                self._cond.notify_all()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        with self._cond:
+            if not self._stopped and not self._work:
+                self._cond.wait(timeout=timeout)
+            self._work = False
+            return self._stopped
+
+
 def _device_payload(device: DeviceInfo) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "identifiers": [device.identifier],
@@ -1101,7 +1135,7 @@ class MqttBridge:
         self._command_report_generation: int | None = None
         self._mqtt_ready = threading.Event()
         self._mqtt_state_changed = threading.Event()
-        self._stop_event = threading.Event()
+        self._stop_event = _WakeableStopEvent()
         self._sigterm_requested = False
         self._mqtt_failure: MqttPublishError | None = None
         self._pending_subscribe_mid: int | None = None
@@ -1269,6 +1303,7 @@ class MqttBridge:
                         )
                     else:
                         LOGGER.warning("PA2 poll failed: %s", error)
+                    next_poll = max(next_poll, time.monotonic() + reconnect_delay)
                     self._stop_event.wait(timeout=reconnect_delay)
                     reconnect_delay = min(reconnect_delay * 2, 30.0)
         except KeyboardInterrupt:
@@ -1898,9 +1933,11 @@ class MqttBridge:
                         received_at,
                     )
                 )
+            self._stop_event.wake()
         except (UnicodeDecodeError, ValueError, Full):
             try:
                 self._diagnostics.put_nowait("ERROR: command rejected")
+                self._stop_event.wake()
             except Full:
                 pass
 
